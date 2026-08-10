@@ -1,0 +1,16 @@
+{
+  "name": "portalae-email-tools",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.0",
+    "express": "^5.1.0",
+    "googleapis": "^173.0.0",
+    "imapflow": "^1.5.0",
+    "nodemailer": "^9.0.3"
+  }
+}
