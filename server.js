@@ -1,277 +1,685 @@
 import "dotenv/config";
 import express from "express";
+import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
 import { google } from "googleapis";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const app = express();
-const port = Number(process.env.PORT || 3000);
 
-app.use(express.json({ limit: "1mb" }));
-app.use(express.static(__dirname));
-app.use("/partner-credential", express.static(__dirname));
+const PAGE_FILE = path.join(__dirname, "partner-credentials-generator.html");
+const EMAIL_PATTERN = /^[^\s@,;<>()"']+@[^\s@,;<>()"']+\.[^\s@,;<>()"']{2,}$/;
+const MAX_FIELD_LENGTH = 200;
+const WINDOW_15_MIN = 15 * 60 * 1000;
+const WINDOW_1_DAY = 24 * 60 * 60 * 1000;
 
-function requiredEnv(name) {
-  const value = process.env[name];
-  if (!value) {
-    throw new Error(`Missing ${name} in .env`);
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+function toBool(value, fallback) {
+  if (value === undefined || value === "") {
+    return fallback;
   }
-  return value;
+  return String(value).trim().toLowerCase() === "true";
 }
 
-function createTransporter() {
-  return nodemailer.createTransport({
-    host: requiredEnv("SMTP_HOST"),
-    port: Number(process.env.SMTP_PORT || 465),
-    secure: String(process.env.SMTP_SECURE || "true").toLowerCase() === "true",
-    auth: {
-      user: requiredEnv("SMTP_USER"),
-      pass: requiredEnv("SMTP_PASS")
+function toInt(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function toList(value) {
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function parseTrustProxy(value) {
+  if (value === undefined || value === "" || value === "false") {
+    return false;
+  }
+  if (value === "true") {
+    return true;
+  }
+  const hops = Number.parseInt(value, 10);
+  return Number.isFinite(hops) ? hops : value;
+}
+
+function loadServiceAccountCredentials(env, baseDir, errors) {
+  const inline = env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim();
+  if (inline) {
+    try {
+      const json = inline.startsWith("{") ? inline : Buffer.from(inline, "base64").toString("utf8");
+      return { credentials: JSON.parse(json) };
+    } catch {
+      errors.push("GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON (or base64-encoded JSON)");
+      return null;
     }
+  }
+
+  const keyFile = path.resolve(baseDir, env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE || "service-account.json");
+  if (!fs.existsSync(keyFile)) {
+    errors.push(`Google service account key file not found: ${keyFile} (set GOOGLE_SERVICE_ACCOUNT_KEY_FILE or GOOGLE_SERVICE_ACCOUNT_JSON)`);
+    return null;
+  }
+  return { keyFile };
+}
+
+export function loadConfig(env = process.env, { baseDir = __dirname } = {}) {
+  const errors = [];
+  const required = (name) => {
+    const value = env[name]?.trim();
+    if (!value) {
+      errors.push(`${name} is required`);
+    }
+    return value;
+  };
+
+  const isProduction = env.NODE_ENV === "production";
+  const config = {
+    isProduction,
+    port: toInt(env.PORT, 3000),
+    host: env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1"),
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
+    allowedIps: toList(env.ALLOWED_IPS),
+    partner: {
+      portalLink: env.PORTAL_LINK || "https://www.portalae.com",
+      commissionPassword: env.COMMISSION_PASSWORD || "Ae@2026"
+    },
+    smtp: {
+      host: required("SMTP_HOST"),
+      port: toInt(env.SMTP_PORT, 465),
+      secure: toBool(env.SMTP_SECURE, true),
+      user: required("SMTP_USER"),
+      pass: required("SMTP_PASS")
+    },
+    imap: {
+      host: env.IMAP_HOST || "imap.hostinger.com",
+      port: toInt(env.IMAP_PORT, 993),
+      secure: toBool(env.IMAP_SECURE, true),
+      user: env.IMAP_USER || env.SMTP_USER,
+      pass: env.IMAP_PASS || env.SMTP_PASS,
+      sentFolder: env.IMAP_SENT_FOLDER || ""
+    },
+    mail: {
+      from: env.MAIL_FROM || env.SMTP_USER,
+      subject: env.MAIL_SUBJECT || "PortalAE Partner Portal Access Details"
+    },
+    sheet: {
+      id: required("GOOGLE_SHEET_ID"),
+      tab: env.GOOGLE_SHEET_TAB || "",
+      auth: null
+    },
+    rateLimit: {
+      sendPerIpPer15Min: toInt(env.RATE_LIMIT_SEND_PER_15MIN, 20),
+      sendTotalPerDay: toInt(env.RATE_LIMIT_SEND_PER_DAY, 200),
+      sheetPerIpPer15Min: toInt(env.RATE_LIMIT_SHEET_PER_15MIN, 40)
+    }
+  };
+
+  if (!/^https?:\/\/\S+$/i.test(config.partner.portalLink)) {
+    errors.push("PORTAL_LINK must be an http(s) URL");
+  }
+
+  config.sheet.auth = loadServiceAccountCredentials(env, baseDir, errors);
+
+  if (errors.length) {
+    const error = new Error(`Invalid configuration:\n  - ${errors.join("\n  - ")}`);
+    error.code = "CONFIG_INVALID";
+    throw error;
+  }
+
+  return config;
+}
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+function log(level, event, fields = {}) {
+  const line = JSON.stringify({ time: new Date().toISOString(), level, event, ...fields });
+  (level === "error" ? console.error : console.log)(line);
+}
+
+// ---------------------------------------------------------------------------
+// Page + email template
+// ---------------------------------------------------------------------------
+
+export function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Reads the generator page once. The email template is taken from the page's
+ * <script type="text/plain" id="email-template"> block, so the browser preview and
+ * the email the server sends always come from the same template.
+ */
+export function loadPage(file = PAGE_FILE) {
+  const html = fs.readFileSync(file, "utf8");
+
+  const templateMatch = /<script type="text\/plain" id="email-template">([\s\S]*?)<\/script>/.exec(html);
+  if (!templateMatch) {
+    throw new Error(`Email template block not found in ${file}`);
+  }
+
+  // Browsers hash an inline script after the HTML parser normalises CRLF/CR to LF.
+  const scriptHashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => {
+    const source = match[1].replace(/\r\n?/g, "\n");
+    return `'sha256-${createHash("sha256").update(source, "utf8").digest("base64")}'`;
   });
+
+  return { html, emailTemplate: templateMatch[1].replace(/\r\n?/g, "\n"), scriptHashes };
 }
 
-function createSheetsClient() {
-  const keyFile = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE || "service-account.json";
-  const auth = new google.auth.GoogleAuth({
-    keyFile: path.resolve(__dirname, keyFile),
-    scopes: ["https://www.googleapis.com/auth/spreadsheets"]
-  });
-
-  return google.sheets({ version: "v4", auth });
+function renderEmailHtml(template, data) {
+  let output = template;
+  for (const [key, value] of Object.entries(data)) {
+    output = output.replaceAll(`{{${key}}}`, escapeHtml(value));
+  }
+  return output;
 }
 
-function sanitizeSheetValue(value) {
-  return String(value || "").trim();
+function renderEmailText(data) {
+  return [
+    `Dear ${data.partner_name},`,
+    "",
+    "We are pleased to share your PortalAE access details.",
+    "",
+    `Company: ${data.company}`,
+    `User Id: ${data.email}`,
+    `Password: ${data.password}`,
+    `Commission Password: ${data.commission_password}`,
+    `Mobile: ${data.mobile}`,
+    `Country: ${data.country}`,
+    `State: ${data.state}`,
+    `City: ${data.city}`,
+    "",
+    `Portal Access: ${data.portal_link}`,
+    "",
+    "Regards,",
+    "PortalAE Team"
+  ].join("\n");
 }
+
+// ---------------------------------------------------------------------------
+// External services (SMTP, IMAP, Google Sheets)
+// ---------------------------------------------------------------------------
 
 function quoteSheetName(name) {
   return `'${String(name).replaceAll("'", "''")}'`;
 }
 
-async function getSheetTabs(sheets, spreadsheetId) {
-  const spreadsheet = await sheets.spreadsheets.get({
-    spreadsheetId,
-    fields: "sheets.properties(sheetId,title)"
+function cellText(value) {
+  return String(value ?? "").trim();
+}
+
+/** Serialises async tasks so concurrent sheet writes cannot claim the same row. */
+function createSerialQueue() {
+  let tail = Promise.resolve();
+  return (task) => {
+    const run = tail.then(task, task);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
+
+export function createServices(config) {
+  const transporter = nodemailer.createTransport({
+    host: config.smtp.host,
+    port: config.smtp.port,
+    secure: config.smtp.secure,
+    auth: { user: config.smtp.user, pass: config.smtp.pass }
   });
 
-  return spreadsheet.data.sheets?.map((sheet) => sheet.properties).filter(Boolean) || [];
-}
-
-async function resolveSheetTab(sheets, spreadsheetId) {
-  const configuredTab = process.env.GOOGLE_SHEET_TAB;
-  const tabs = await getSheetTabs(sheets, spreadsheetId);
-  const tabNames = tabs.map((tab) => tab.title).filter(Boolean);
-
-  if (!tabNames.length) {
-    throw new Error("No sheet tabs were found in the Google Sheet.");
-  }
-
-  if (configuredTab && tabNames.includes(configuredTab)) {
-    return configuredTab;
-  }
-
-  return tabNames[0];
-}
-
-async function getSheetIdByTitle(sheets, spreadsheetId, sheetTab) {
-  const tabs = await getSheetTabs(sheets, spreadsheetId);
-  const tab = tabs.find((item) => item.title === sheetTab);
-
-  if (tab?.sheetId === undefined) {
-    throw new Error(`Could not find sheet tab: ${sheetTab}`);
-  }
-
-  return tab.sheetId;
-}
-
-async function findNextPartnerRow(sheets, spreadsheetId, sheetTab) {
-  const result = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: `${quoteSheetName(sheetTab)}!A:F`,
-    valueRenderOption: "FORMATTED_VALUE"
-  });
-  const rows = result.data.values || [];
-  let lastPartnerRow = 1;
-
-  rows.forEach((row, index) => {
-    const rowNumber = index + 1;
-    const hasPartnerData = [0, 1, 2, 3, 5].some((columnIndex) => {
-      return sanitizeSheetValue(row[columnIndex]);
-    });
-
-    if (rowNumber > 1 && hasPartnerData) {
-      lastPartnerRow = rowNumber;
-    }
-  });
-
-  return lastPartnerRow + 1;
-}
-
-async function copyPreviousRowFormat(sheets, spreadsheetId, sheetTab, targetRow) {
-  if (targetRow <= 2) {
-    return;
-  }
-
-  const sheetId = await getSheetIdByTitle(sheets, spreadsheetId, sheetTab);
-  await sheets.spreadsheets.batchUpdate({
-    spreadsheetId,
-    requestBody: {
-      requests: [
-        {
-          copyPaste: {
-            source: {
-              sheetId,
-              startRowIndex: targetRow - 2,
-              endRowIndex: targetRow - 1
-            },
-            destination: {
-              sheetId,
-              startRowIndex: targetRow - 1,
-              endRowIndex: targetRow
-            },
-            pasteType: "PASTE_FORMAT",
-            pasteOrientation: "NORMAL"
-          }
-        }
-      ]
-    }
-  });
-}
-
-function buildMessageId() {
-  const domain = String(process.env.SMTP_USER || "localhost").split("@")[1] || "localhost";
-  return `<${randomUUID()}@${domain}>`;
-}
-
-function createMessageBuilder() {
-  return nodemailer.createTransport({
+  const messageBuilder = nodemailer.createTransport({
     streamTransport: true,
     buffer: true,
     newline: "unix"
   });
-}
 
-async function findSentFolder(client) {
-  if (process.env.IMAP_SENT_FOLDER) {
-    return process.env.IMAP_SENT_FOLDER;
+  const sheets = google.sheets({
+    version: "v4",
+    auth: new google.auth.GoogleAuth({
+      ...config.sheet.auth,
+      scopes: ["https://www.googleapis.com/auth/spreadsheets"]
+    })
+  });
+  const spreadsheetId = config.sheet.id;
+  const enqueueSheetWrite = createSerialQueue();
+
+  async function findSentFolder(client) {
+    if (config.imap.sentFolder) {
+      return config.imap.sentFolder;
+    }
+    const mailboxes = await client.list();
+    const sentMailbox = mailboxes.find((mailbox) => mailbox.specialUse === "\\Sent")
+      || mailboxes.find((mailbox) => /(^|[./])sent($|[./])/i.test(mailbox.path))
+      || mailboxes.find((mailbox) => /sent/i.test(mailbox.name));
+    return sentMailbox?.path || "INBOX.Sent";
   }
 
-  const mailboxes = await client.list();
-  const sentMailbox = mailboxes.find((mailbox) => mailbox.specialUse === "\\Sent")
-    || mailboxes.find((mailbox) => /(^|[./])sent($|[./])/i.test(mailbox.path))
-    || mailboxes.find((mailbox) => /sent/i.test(mailbox.name));
+  async function saveToSentFolder(mailOptions) {
+    const client = new ImapFlow({
+      host: config.imap.host,
+      port: config.imap.port,
+      secure: config.imap.secure,
+      auth: { user: config.imap.user, pass: config.imap.pass },
+      logger: false
+    });
 
-  return sentMailbox?.path || "INBOX.Sent";
+    await client.connect();
+    try {
+      const sentFolder = await findSentFolder(client);
+      const raw = await messageBuilder.sendMail(mailOptions);
+      await client.append(sentFolder, raw.message, ["\\Seen"], new Date());
+      return sentFolder;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  async function getTabs() {
+    const spreadsheet = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: "sheets.properties(sheetId,title)"
+    });
+    return spreadsheet.data.sheets?.map((sheet) => sheet.properties).filter(Boolean) || [];
+  }
+
+  async function resolveTab() {
+    const tabs = await getTabs();
+    if (!tabs.length) {
+      throw new Error("No sheet tabs were found in the Google Sheet.");
+    }
+    if (config.sheet.tab) {
+      const configured = tabs.find((tab) => tab.title === config.sheet.tab);
+      if (!configured) {
+        throw new Error(`Configured GOOGLE_SHEET_TAB "${config.sheet.tab}" does not exist in the sheet.`);
+      }
+      return configured;
+    }
+    return tabs[0];
+  }
+
+  async function findNextPartnerRow(tabTitle) {
+    const result = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${quoteSheetName(tabTitle)}!A:F`,
+      valueRenderOption: "FORMATTED_VALUE"
+    });
+    const rows = result.data.values || [];
+    let lastPartnerRow = 1;
+
+    rows.forEach((row, index) => {
+      const rowNumber = index + 1;
+      // Column E (portal link) is ignored: it may be pre-filled on empty rows.
+      const hasPartnerData = [0, 1, 2, 3, 5].some((column) => cellText(row[column]));
+      if (rowNumber > 1 && hasPartnerData) {
+        lastPartnerRow = rowNumber;
+      }
+    });
+
+    return lastPartnerRow + 1;
+  }
+
+  async function copyPreviousRowFormat(sheetId, targetRow) {
+    if (targetRow <= 2) {
+      return;
+    }
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [{
+          copyPaste: {
+            source: { sheetId, startRowIndex: targetRow - 2, endRowIndex: targetRow - 1 },
+            destination: { sheetId, startRowIndex: targetRow - 1, endRowIndex: targetRow },
+            pasteType: "PASTE_FORMAT",
+            pasteOrientation: "NORMAL"
+          }
+        }]
+      }
+    });
+  }
+
+  function appendPartnerRow(values) {
+    return enqueueSheetWrite(async () => {
+      const tab = await resolveTab();
+      const nextRow = await findNextPartnerRow(tab.title);
+      await copyPreviousRowFormat(tab.sheetId, nextRow);
+      const result = await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${quoteSheetName(tab.title)}!A${nextRow}:F${nextRow}`,
+        // RAW stores input as plain text, so values such as "=IMPORTXML(...)" or "+91..."
+        // are never evaluated as formulas.
+        valueInputOption: "RAW",
+        requestBody: { values: [values] }
+      });
+      return { updatedRange: result.data.updatedRange || "", rowsAdded: result.data.updatedRows || 1 };
+    });
+  }
+
+  return {
+    sendMail: (mailOptions) => transporter.sendMail(mailOptions),
+    saveToSentFolder,
+    appendPartnerRow,
+    verify: () => transporter.verify(),
+    close: () => transporter.close()
+  };
 }
 
-async function saveToSentFolder(mailOptions) {
-  const client = new ImapFlow({
-    host: process.env.IMAP_HOST || "imap.hostinger.com",
-    port: Number(process.env.IMAP_PORT || 993),
-    secure: String(process.env.IMAP_SECURE || "true").toLowerCase() === "true",
-    auth: {
-      user: process.env.IMAP_USER || requiredEnv("SMTP_USER"),
-      pass: process.env.IMAP_PASS || requiredEnv("SMTP_PASS")
-    },
-    logger: false
+// ---------------------------------------------------------------------------
+// HTTP app
+// ---------------------------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+    this.expose = true;
+  }
+}
+
+function requireString(body, field, label) {
+  const value = body?.[field];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, `${label} is required.`);
+  }
+  if (value.length > MAX_FIELD_LENGTH) {
+    throw new HttpError(400, `${label} is too long.`);
+  }
+  return value.trim();
+}
+
+function optionalString(body, field, label) {
+  const value = body?.[field];
+  if (value === undefined || value === null || value === "") {
+    return "";
+  }
+  return requireString(body, field, label);
+}
+
+function requireEmail(body, field, label) {
+  const value = requireString(body, field, label);
+  if (value.length > 254 || !EMAIL_PATTERN.test(value)) {
+    throw new HttpError(400, `${label} must be a single valid email address.`);
+  }
+  return value;
+}
+
+function normaliseIp(ip) {
+  return String(ip || "").replace(/^::ffff:/, "");
+}
+
+function limiter({ windowMs, limit, message, keyGenerator }) {
+  return rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: { error: message },
+    ...(keyGenerator ? { keyGenerator } : {})
+  });
+}
+
+export function createApp(config, services, { page = loadPage() } = {}) {
+  const app = express();
+  app.disable("x-powered-by");
+  // Strict routing keeps "/partner-credential" and "/partner-credential/" distinct,
+  // so the trailing-slash redirect below cannot loop.
+  app.set("strict routing", true);
+  app.set("trust proxy", config.trustProxy);
+
+  app.use((req, res, next) => {
+    req.id = randomUUID();
+    res.setHeader("X-Request-Id", req.id);
+    next();
   });
 
-  await client.connect();
-  try {
-    const sentFolder = await findSentFolder(client);
-    const builder = createMessageBuilder();
-    const rawMessage = await builder.sendMail(mailOptions);
-    await client.append(sentFolder, rawMessage.message, ["\\Seen"], new Date());
-    return sentFolder;
-  } finally {
-    await client.logout().catch(() => {});
+  app.use(helmet({
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: {
+        defaultSrc: ["'none'"],
+        scriptSrc: page.scriptHashes.length ? page.scriptHashes : ["'none'"],
+        styleSrc: ["'unsafe-inline'"],
+        imgSrc: ["'self'", "data:", "https:"],
+        connectSrc: ["'self'"],
+        frameSrc: ["'self'"],
+        baseUri: ["'none'"],
+        formAction: ["'none'"],
+        frameAncestors: ["'none'"]
+      }
+    },
+    strictTransportSecurity: config.isProduction
+  }));
+
+  // Liveness probe for the hosting platform (always reachable).
+  app.get("/healthz", (req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Optional network restriction: when ALLOWED_IPS is set, only those addresses get in.
+  if (config.allowedIps.length) {
+    const allowed = new Set(config.allowedIps.map(normaliseIp));
+    app.use((req, res, next) => {
+      if (allowed.has(normaliseIp(req.ip))) {
+        return next();
+      }
+      log("warn", "access.denied_ip", { requestId: req.id, ip: req.ip });
+      return res.status(403).json({ error: "Access denied." });
+    });
   }
-}
 
-app.post("/api/send-credentials", async (req, res) => {
-  const { to, subject, html, text } = req.body || {};
+  // Pages and API responses may carry partner credentials: never cache them.
+  app.use((req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
 
-  if (!to || !subject || !html) {
-    return res.status(400).json({ error: "Recipient, subject, and HTML body are required." });
+  const sendPage = (req, res) => {
+    res.type("html").send(page.html);
+  };
+  app.get("/partner-credential", (req, res) => res.redirect(301, "/partner-credential/"));
+  for (const prefix of ["", "/partner-credential"]) {
+    app.get(`${prefix}/`, sendPage);
+    app.get(`${prefix}/partner-credentials-generator.html`, sendPage);
   }
 
-  try {
-    const transporter = createTransporter();
-    const mailOptions = {
-      from: process.env.MAIL_FROM || requiredEnv("SMTP_USER"),
-      to,
-      subject,
-      html,
-      text,
-      messageId: buildMessageId()
+  const api = express.Router();
+
+  // Block cross-site requests: a browser on another website cannot drive this API.
+  api.use((req, res, next) => {
+    if (req.method === "GET" || req.method === "HEAD") {
+      return next();
+    }
+    const fetchSite = req.get("sec-fetch-site");
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      throw new HttpError(403, "Cross-site requests are not allowed.");
+    }
+    const origin = req.get("origin");
+    if (origin) {
+      let originHost = "";
+      try {
+        originHost = new URL(origin).host;
+      } catch {
+        // fall through to rejection
+      }
+      if (originHost !== req.get("host")) {
+        throw new HttpError(403, "Cross-site requests are not allowed.");
+      }
+    }
+    if (!req.is("application/json")) {
+      throw new HttpError(415, "Content-Type must be application/json.");
+    }
+    return next();
+  });
+  api.use(express.json({ limit: "20kb" }));
+
+  api.get("/config", (req, res) => {
+    res.json({
+      portalLink: config.partner.portalLink,
+      commissionPassword: config.partner.commissionPassword
+    });
+  });
+
+  const sendLimiters = [
+    limiter({
+      windowMs: WINDOW_15_MIN,
+      limit: config.rateLimit.sendPerIpPer15Min,
+      message: "Too many emails sent from this device. Try again later."
+    }),
+    // Global cap across all visitors, protecting the mailbox's sending reputation.
+    limiter({
+      windowMs: WINDOW_1_DAY,
+      limit: config.rateLimit.sendTotalPerDay,
+      message: "Daily email limit reached. Try again tomorrow.",
+      keyGenerator: () => "all-clients"
+    })
+  ];
+
+  api.post("/send-credentials", ...sendLimiters, async (req, res) => {
+    // The server builds the email from these fields; callers cannot supply HTML,
+    // a subject or extra recipients.
+    const data = {
+      partner_name: requireString(req.body, "partnerName", "Partner name"),
+      company: requireString(req.body, "company", "Company"),
+      email: requireEmail(req.body, "email", "Email"),
+      password: requireString(req.body, "password", "Password"),
+      mobile: requireString(req.body, "mobile", "Mobile"),
+      country: optionalString(req.body, "country", "Country"),
+      state: requireString(req.body, "state", "State"),
+      city: requireString(req.body, "city", "City"),
+      commission_password: config.partner.commissionPassword,
+      portal_link: config.partner.portalLink
     };
-    const info = await transporter.sendMail(mailOptions);
+    const domain = config.smtp.user.split("@")[1] || "localhost";
+
+    const mailOptions = {
+      from: config.mail.from,
+      to: data.email,
+      subject: config.mail.subject,
+      html: renderEmailHtml(page.emailTemplate, data),
+      text: renderEmailText(data),
+      messageId: `<${randomUUID()}@${domain}>`
+    };
+
+    const info = await services.sendMail(mailOptions);
+    log("info", "email.sent", { requestId: req.id, ip: req.ip, to: data.email, messageId: info.messageId });
 
     try {
-      const sentFolder = await saveToSentFolder(mailOptions);
+      const sentFolder = await services.saveToSentFolder(mailOptions);
       return res.json({ ok: true, messageId: info.messageId, sentSaved: true, sentFolder });
-    } catch (imapError) {
+    } catch (error) {
+      log("error", "email.sent_copy_failed", { requestId: req.id, message: error.message });
       return res.status(207).json({
         ok: true,
         messageId: info.messageId,
         sentSaved: false,
-        warning: `Email sent, but could not save to Sent folder: ${imapError.message}`
+        warning: "Email sent, but a copy could not be saved to the Sent folder."
       });
     }
+  });
 
-  } catch (error) {
-    return res.status(500).json({ error: error.message || "Email could not be sent." });
-  }
-});
+  api.post("/add-to-sheet", limiter({
+    windowMs: WINDOW_15_MIN,
+    limit: config.rateLimit.sheetPerIpPer15Min,
+    message: "Too many sheet updates from this device. Try again later."
+  }), async (req, res) => {
+    const row = [
+      requireString(req.body, "company", "Company"),
+      requireEmail(req.body, "email", "Email"),
+      requireString(req.body, "mobile", "Phone"),
+      requireString(req.body, "country", "Country").toUpperCase(),
+      config.partner.portalLink,
+      requireString(req.body, "password", "Password")
+    ];
 
-app.post("/api/add-to-sheet", async (req, res) => {
-  const { company, email, mobile, country, portalLink, password } = req.body || {};
+    const result = await services.appendPartnerRow(row);
+    log("info", "sheet.row_added", { requestId: req.id, ip: req.ip, email: row[1], range: result.updatedRange });
+    return res.json({ ok: true, ...result });
+  });
 
-  if (!company || !email || !mobile || !country || !portalLink || !password) {
-    return res.status(400).json({
-      error: "Company, email, phone, country, login, and password are required."
-    });
-  }
+  app.use("/api", api);
+  app.use("/partner-credential/api", api);
 
+  app.use((req, res) => {
+    res.status(404).json({ error: "Not found." });
+  });
+
+  // eslint-disable-next-line no-unused-vars
+  app.use((error, req, res, next) => {
+    const status = error.status || error.statusCode || 500;
+    if (status >= 500) {
+      log("error", "request.failed", {
+        requestId: req.id,
+        method: req.method,
+        path: req.path,
+        message: error.message,
+        stack: error.stack
+      });
+      return res.status(500).json({
+        error: `Something went wrong. Reference: ${req.id}`,
+        requestId: req.id
+      });
+    }
+    const message = error.expose ? error.message : "Invalid request.";
+    return res.status(status).json({ error: message, requestId: req.id });
+  });
+
+  return app;
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
+
+function start() {
+  let config;
   try {
-    const sheets = createSheetsClient();
-    const spreadsheetId = process.env.GOOGLE_SHEET_ID || "1JVIxfih8gKJ0XpivrVxSdLh42fkpK53GHXS8IcKrBWQ";
-    const sheetTab = await resolveSheetTab(sheets, spreadsheetId);
-    const nextRow = await findNextPartnerRow(sheets, spreadsheetId, sheetTab);
-    await copyPreviousRowFormat(sheets, spreadsheetId, sheetTab, nextRow);
-    const values = [[
-      sanitizeSheetValue(company),
-      sanitizeSheetValue(email),
-      sanitizeSheetValue(mobile),
-      sanitizeSheetValue(country).toUpperCase(),
-      sanitizeSheetValue(portalLink),
-      sanitizeSheetValue(password)
-    ]];
-
-    const result = await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${quoteSheetName(sheetTab)}!A${nextRow}:F${nextRow}`,
-      valueInputOption: "USER_ENTERED",
-      requestBody: { values }
-    });
-
-    return res.json({
-      ok: true,
-      updatedRange: result.data.updatedRange || "",
-      rowsAdded: result.data.updatedRows || 1
-    });
+    config = loadConfig();
   } catch (error) {
-    return res.status(500).json({ error: error.message || "Could not add details to Google Sheet." });
+    console.error(error.message);
+    process.exit(1);
   }
-});
 
-app.listen(port, () => {
-  console.log(`PortalAE email sender running at http://localhost:${port}`);
-  console.log(`Open http://localhost:${port}/partner-credentials-generator.html`);
-});
+  const services = createServices(config);
+  const app = createApp(config, services);
+  const server = app.listen(config.port, config.host, () => {
+    log("info", "server.started", {
+      host: config.host,
+      port: config.port,
+      production: config.isProduction,
+      ipAllowList: config.allowedIps.length > 0
+    });
+    log("info", "server.url", { url: `http://localhost:${config.port}/` });
+  });
+
+  services.verify()
+    .then(() => log("info", "smtp.verified"))
+    .catch((error) => log("error", "smtp.verify_failed", { message: error.message }));
+
+  const shutdown = (signal) => {
+    log("info", "server.stopping", { signal });
+    server.close(() => {
+      services.close();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  start();
+}
