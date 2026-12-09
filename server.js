@@ -13,7 +13,8 @@ import { createHash, randomUUID } from "node:crypto";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PAGE_FILE = path.join(__dirname, "partner-credentials-generator.html");
+// Written as new URL(..., import.meta.url) so Vercel's file tracer bundles the page with the function.
+const PAGE_FILE = fileURLToPath(new URL("./partner-credentials-generator.html", import.meta.url));
 const EMAIL_PATTERN = /^[^\s@,;<>()"']+@[^\s@,;<>()"']+\.[^\s@,;<>()"']{2,}$/;
 const MAX_FIELD_LENGTH = 200;
 const WINDOW_15_MIN = 15 * 60 * 1000;
@@ -85,7 +86,8 @@ export function loadConfig(env = process.env, { baseDir = __dirname } = {}) {
     isProduction,
     port: toInt(env.PORT, 3000),
     host: env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1"),
-    trustProxy: parseTrustProxy(env.TRUST_PROXY),
+    // Vercel always sits behind exactly one proxy hop; trust it so rate limits see real client IPs.
+    trustProxy: env.TRUST_PROXY !== undefined ? parseTrustProxy(env.TRUST_PROXY) : (env.VERCEL ? 1 : false),
     allowedIps: toList(env.ALLOWED_IPS),
     partner: {
       portalLink: env.PORTAL_LINK || "https://www.portalae.com",
@@ -640,7 +642,56 @@ export function createApp(config, services, { page = loadPage() } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Startup
+// Serverless entry (Vercel)
+// ---------------------------------------------------------------------------
+
+/**
+ * App served when the deployment is misconfigured: instead of crashing every request with an
+ * opaque 500, it explains what is missing (variable names only, never values).
+ */
+export function createMisconfiguredApp(reason) {
+  const app = express();
+  app.disable("x-powered-by");
+  app.use((req, res) => {
+    res.status(503).setHeader("Cache-Control", "no-store");
+    if (req.accepts(["html", "json"]) === "html") {
+      return res.type("html").send(
+        "<!DOCTYPE html><meta charset=\"utf-8\"><title>Service not configured</title>"
+        + "<body style=\"font-family:system-ui,sans-serif;max-width:640px;margin:15vh auto;padding:0 20px\">"
+        + "<h1>Service not configured</h1><p>The server is missing required settings:</p>"
+        + `<pre style="white-space:pre-wrap;background:#f4f4f5;padding:12px;border-radius:8px">${escapeHtml(reason)}</pre>`
+        + "<p>Add them in the hosting platform's Environment Variables, then redeploy.</p></body>"
+      );
+    }
+    return res.json({ ok: false, error: "Service not configured.", detail: reason });
+  });
+  return app;
+}
+
+/** Builds the real app, or the misconfigured app if settings or files are missing. */
+export function buildApp(env = process.env) {
+  try {
+    const config = loadConfig(env);
+    return createApp(config, createServices(config));
+  } catch (error) {
+    log("error", "server.misconfigured", { message: error.message });
+    return createMisconfiguredApp(error.message);
+  }
+}
+
+// Vercel imports this file and serves its default export; it never runs `node server.js`.
+// Elsewhere the app is only built on first use, so importing this module has no side effects.
+let lazyApp;
+const handler = process.env.VERCEL
+  ? buildApp()
+  : (req, res) => {
+    lazyApp ??= buildApp();
+    return lazyApp(req, res);
+  };
+export default handler;
+
+// ---------------------------------------------------------------------------
+// Startup (local / VPS / container: `npm start`)
 // ---------------------------------------------------------------------------
 
 function start() {

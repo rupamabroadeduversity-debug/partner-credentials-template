@@ -45,6 +45,21 @@ list and exits instead of failing later on a request.
 
 The app also works under the `/partner-credential/` path prefix.
 
+### Vercel
+
+Vercel imports `server.js` and serves its default export. No `vercel.json` is needed.
+
+1. In **Project → Settings → Environment Variables** (Production), add every REQUIRED variable from
+   `.env.example`. `service-account.json` is not in git, so supply the Google key as
+   `GOOGLE_SERVICE_ACCOUNT_JSON`. To copy it base64-encoded to the clipboard (Windows):
+   ```bash
+   node -e "process.stdout.write(require('fs').readFileSync('service-account.json').toString('base64'))" | clip
+   ```
+2. Redeploy. Environment variable changes apply only to new deployments.
+3. If a variable is missing, the site shows **"Service not configured"** with the missing variable
+   names (never their values) instead of crashing.
+4. Rate limits are kept in memory per function instance, so on Vercel they are best-effort.
+
 ## Security model (no login)
 
 - **The email content is fixed by the server.** The browser sends only the partner fields. The

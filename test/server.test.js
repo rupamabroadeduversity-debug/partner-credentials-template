@@ -310,3 +310,53 @@ describe("loadConfig", () => {
     assert.equal(loaded.partner.commissionPassword, "Ae@2026");
   });
 });
+
+describe("Vercel entry (default export)", () => {
+  // Runs in a child process from an empty directory so the local .env is not loaded,
+  // mirroring how Vercel imports server.js and serves its default export.
+  const serverUrl = new URL("../server.js", import.meta.url).href;
+  const script = `
+    import http from "node:http";
+    const { default: handler } = await import(${JSON.stringify(serverUrl)});
+    const server = http.createServer(handler).listen(0, "127.0.0.1", async () => {
+      const base = "http://127.0.0.1:" + server.address().port;
+      const out = {};
+      for (const p of ["/", "/healthz", "/api/config"]) {
+        const r = await fetch(base + p, { headers: { Accept: p === "/" ? "text/html" : "application/json" } });
+        out[p] = { status: r.status, body: (await r.text()).slice(0, 4000) };
+      }
+      console.log(JSON.stringify(out));
+      server.close();
+    });
+  `;
+
+  async function runAsVercel(extraEnv) {
+    const { execFileSync } = await import("node:child_process");
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pc-vercel-"));
+    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, VERCEL: "1", NODE_ENV: "production", ...extraEnv };
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd, env, encoding: "utf8" });
+    return JSON.parse(output.trim().split("\n").pop());
+  }
+
+  test("exports a working app when configured", async () => {
+    const result = await runAsVercel({
+      SMTP_HOST: "smtp.example.com",
+      SMTP_USER: "sender@example.com",
+      SMTP_PASS: "x",
+      GOOGLE_SHEET_ID: "sheet",
+      GOOGLE_SERVICE_ACCOUNT_JSON: Buffer.from("{}").toString("base64")
+    });
+    assert.equal(result["/"].status, 200);
+    assert.match(result["/"].body, /<title>PortalAE Credentials Generator<\/title>/);
+    assert.equal(result["/healthz"].status, 200);
+    assert.equal(result["/api/config"].status, 200);
+  });
+
+  test("explains missing settings instead of crashing", async () => {
+    const result = await runAsVercel({});
+    assert.equal(result["/"].status, 503);
+    assert.match(result["/"].body, /Service not configured/);
+    assert.match(result["/"].body, /SMTP_HOST is required/);
+    assert.equal(result["/healthz"].status, 503);
+  });
+});
