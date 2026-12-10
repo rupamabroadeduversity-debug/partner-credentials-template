@@ -10,7 +10,7 @@ function makeConfig(overrides = {}) {
     isProduction: false,
     trustProxy: false,
     allowedIps: [],
-    partner: { portalLink: "https://portal.example.com", commissionPassword: "Comm@123" },
+    partner: { portalLink: "https://portal.example.com", commissionPassword: "Comm@123", mouLink: "https://mou.example.com" },
     smtp: { user: "sender@example.com" },
     mail: { from: "PortalAE <sender@example.com>", subject: "Fixed Subject" },
     rateLimit: { sendPerIpPer15Min: 1000, sendTotalPerDay: 1000, sheetPerIpPer15Min: 1000 },
@@ -108,9 +108,13 @@ describe("page delivery", () => {
 });
 
 describe("GET /api/config", () => {
-  test("returns the server's portal link and commission password", async () => {
+  test("returns the server's portal link, commission password and MOU link", async () => {
     const response = await request("/api/config");
-    assert.deepEqual(await response.json(), { portalLink: "https://portal.example.com", commissionPassword: "Comm@123" });
+    assert.deepEqual(await response.json(), {
+      portalLink: "https://portal.example.com",
+      commissionPassword: "Comm@123",
+      mouLink: "https://mou.example.com"
+    });
   });
 });
 
@@ -132,6 +136,8 @@ describe("POST /api/send-credentials", () => {
     assert.doesNotMatch(mail.html, /\{\{\w+\}\}/, "all placeholders are filled");
     assert.match(mail.text, /Dear Rahul <b>Sharma<\/b>,/);
     assert.match(mail.text, /Commission Password: Comm@123/);
+    assert.match(mail.html, /href="https:\/\/mou\.example\.com"/);
+    assert.match(mail.text, /MOU Link: https:\/\/mou\.example\.com/);
   });
 
   test("ignores caller-supplied html, subject and recipients", async () => {
@@ -308,6 +314,19 @@ describe("loadConfig", () => {
     assert.equal(loaded.host, "0.0.0.0");
     assert.deepEqual(loaded.allowedIps, ["203.0.113.5", "198.51.100.7"]);
     assert.equal(loaded.partner.commissionPassword, "Ae@2026");
+    assert.equal(loaded.partner.mouLink, "https://mou.aeglobal.study");
+  });
+
+  test("rejects a MOU_LINK that is not an http(s) URL", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-test-"));
+    fs.writeFileSync(path.join(dir, "service-account.json"), "{}");
+    assert.throws(() => loadConfig({
+      SMTP_HOST: "smtp.example.com",
+      SMTP_USER: "sender@example.com",
+      SMTP_PASS: "x",
+      GOOGLE_SHEET_ID: "sheet",
+      MOU_LINK: "javascript:alert(1)"
+    }, { baseDir: dir }), /MOU_LINK must be an http\(s\) URL/);
   });
 });
 

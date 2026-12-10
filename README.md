@@ -71,8 +71,8 @@ Vercel imports `server.js` and serves its default export. No `vercel.json` is ne
   cannot make a visitor's browser send emails or write rows.
 - **Optional network allow-list**: `ALLOWED_IPS`.
 - Only the generator page is served. No other project file (keys, `.env`, source) is reachable.
-- The portal link and commission password come from the server (`PORTAL_LINK`,
-  `COMMISSION_PASSWORD`). The page loads them from `GET /api/config`.
+- The portal link, commission password and MOU link come from the server (`PORTAL_LINK`,
+  `COMMISSION_PASSWORD`, `MOU_LINK`). The page loads them from `GET /api/config`.
 - Sheet values are written as `RAW`, so input is never evaluated as a spreadsheet formula.
 - A strict Content-Security-Policy allows only the page's own inline script (pinned by SHA-256
   hash), and the preview renders in a sandboxed iframe. Partner input is HTML-escaped.
@@ -84,7 +84,7 @@ Vercel imports `server.js` and serves its default export. No `vercel.json` is ne
 - **Logs**: one JSON object per line on stdout/stderr. Events include `server.started`,
   `smtp.verified`, `email.sent` (recipient and client IP), `sheet.row_added`, `access.denied_ip`
   and `request.failed`. Passwords are never logged.
-- **Changing the commission password or portal link**: update the environment variable and
+- **Changing the commission password, portal link or MOU link**: update the environment variable and
   restart. The page picks up the new value automatically.
 - **Editing the email**: edit the `<script type="text/plain" id="email-template">` block in
   `partner-credentials-generator.html`. The preview and the sent email both use it.

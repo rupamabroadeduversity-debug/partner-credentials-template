@@ -91,7 +91,8 @@ export function loadConfig(env = process.env, { baseDir = __dirname } = {}) {
     allowedIps: toList(env.ALLOWED_IPS),
     partner: {
       portalLink: env.PORTAL_LINK || "https://www.portalae.com",
-      commissionPassword: env.COMMISSION_PASSWORD || "Ae@2026"
+      commissionPassword: env.COMMISSION_PASSWORD || "Ae@2026",
+      mouLink: env.MOU_LINK || "https://mou.aeglobal.study"
     },
     smtp: {
       host: required("SMTP_HOST"),
@@ -126,6 +127,9 @@ export function loadConfig(env = process.env, { baseDir = __dirname } = {}) {
 
   if (!/^https?:\/\/\S+$/i.test(config.partner.portalLink)) {
     errors.push("PORTAL_LINK must be an http(s) URL");
+  }
+  if (!/^https?:\/\/\S+$/i.test(config.partner.mouLink)) {
+    errors.push("MOU_LINK must be an http(s) URL");
   }
 
   config.sheet.auth = loadServiceAccountCredentials(env, baseDir, errors);
@@ -201,6 +205,7 @@ function renderEmailText(data) {
     `User Id: ${data.email}`,
     `Password: ${data.password}`,
     `Commission Password: ${data.commission_password}`,
+    `MOU Link: ${data.mou_link}`,
     `Mobile: ${data.mobile}`,
     `Country: ${data.country}`,
     `State: ${data.state}`,
@@ -530,7 +535,8 @@ export function createApp(config, services, { page = loadPage() } = {}) {
   api.get("/config", (req, res) => {
     res.json({
       portalLink: config.partner.portalLink,
-      commissionPassword: config.partner.commissionPassword
+      commissionPassword: config.partner.commissionPassword,
+      mouLink: config.partner.mouLink
     });
   });
 
@@ -562,6 +568,7 @@ export function createApp(config, services, { page = loadPage() } = {}) {
       state: requireString(req.body, "state", "State"),
       city: requireString(req.body, "city", "City"),
       commission_password: config.partner.commissionPassword,
+      mou_link: config.partner.mouLink,
       portal_link: config.partner.portalLink
     };
     const domain = config.smtp.user.split("@")[1] || "localhost";
