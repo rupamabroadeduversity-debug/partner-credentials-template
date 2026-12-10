@@ -30,7 +30,7 @@ const services = {
   },
   appendPartnerRow: async (row) => {
     calls.appendPartnerRow.push(row);
-    return { updatedRange: "Partners!A5:F5", rowsAdded: 1 };
+    return { updatedRange: "Partners!A5:G5", rowsAdded: 1 };
   }
 };
 
@@ -64,7 +64,8 @@ const partner = {
   mobile: "+91 99999 99999",
   country: "india",
   state: "West Bengal",
-  city: "Kolkata"
+  city: "Kolkata",
+  bdm: "Prasanna"
 };
 
 before(async () => {
@@ -138,6 +139,8 @@ describe("POST /api/send-credentials", () => {
     assert.match(mail.text, /Commission Password: Comm@123/);
     assert.match(mail.html, /href="https:\/\/mou\.example\.com"/);
     assert.match(mail.text, /MOU Link: https:\/\/mou\.example\.com/);
+    assert.doesNotMatch(mail.html, /Prasanna|BDM/, "BDM is internal and never emailed");
+    assert.doesNotMatch(mail.text, /Prasanna|BDM/, "BDM is internal and never emailed");
   });
 
   test("ignores caller-supplied html, subject and recipients", async () => {
@@ -243,13 +246,21 @@ describe("POST /api/add-to-sheet", () => {
     const response = await request("/api/add-to-sheet", { body: { ...partner, portalLink: "https://evil.example" } });
     assert.equal(response.status, 200);
     assert.deepEqual(calls.appendPartnerRow[0], [
-      "Acme & Co", "partner@example.org", "+91 99999 99999", "INDIA", "https://portal.example.com", "Secret@123"
+      "Acme & Co", "partner@example.org", "+91 99999 99999", "INDIA", "https://portal.example.com", "Secret@123", "Prasanna"
     ]);
   });
 
   test("rejects a missing field", async () => {
     const { password, ...rest } = partner;
     assert.equal((await request("/api/add-to-sheet", { body: rest })).status, 400);
+    assert.equal(calls.appendPartnerRow.length, 0);
+  });
+
+  test("requires the BDM", async () => {
+    const { bdm, ...rest } = partner;
+    const response = await request("/api/add-to-sheet", { body: { ...rest, bdm: "   " } });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /BDM is required/);
     assert.equal(calls.appendPartnerRow.length, 0);
   });
 });

@@ -5,7 +5,9 @@ credentials email, and then:
 
 - **Send Email**: the server builds the email and sends it through the company SMTP mailbox, then
   saves a copy in its Sent folder.
-- **Add To Sheet**: records the partner in the partner Google Sheet.
+- **Add To Sheet**: records the partner in the partner Google Sheet (columns A–G: company, email,
+  phone, country, portal link, password, BDM). The BDM is internal: it is never put in the email or
+  the WhatsApp copy.
 - **Copy WhatsApp Credentials**: copies a WhatsApp-formatted summary to the clipboard.
 
 ## Requirements

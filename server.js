@@ -321,7 +321,7 @@ export function createServices(config) {
   async function findNextPartnerRow(tabTitle) {
     const result = await sheets.spreadsheets.values.get({
       spreadsheetId,
-      range: `${quoteSheetName(tabTitle)}!A:F`,
+      range: `${quoteSheetName(tabTitle)}!A:G`,
       valueRenderOption: "FORMATTED_VALUE"
     });
     const rows = result.data.values || [];
@@ -330,7 +330,7 @@ export function createServices(config) {
     rows.forEach((row, index) => {
       const rowNumber = index + 1;
       // Column E (portal link) is ignored: it may be pre-filled on empty rows.
-      const hasPartnerData = [0, 1, 2, 3, 5].some((column) => cellText(row[column]));
+      const hasPartnerData = [0, 1, 2, 3, 5, 6].some((column) => cellText(row[column]));
       if (rowNumber > 1 && hasPartnerData) {
         lastPartnerRow = rowNumber;
       }
@@ -365,7 +365,7 @@ export function createServices(config) {
       await copyPreviousRowFormat(tab.sheetId, nextRow);
       const result = await sheets.spreadsheets.values.update({
         spreadsheetId,
-        range: `${quoteSheetName(tab.title)}!A${nextRow}:F${nextRow}`,
+        range: `${quoteSheetName(tab.title)}!A${nextRow}:G${nextRow}`,
         // RAW stores input as plain text, so values such as "=IMPORTXML(...)" or "+91..."
         // are never evaluated as formulas.
         valueInputOption: "RAW",
@@ -610,11 +610,13 @@ export function createApp(config, services, { page = loadPage() } = {}) {
       requireString(req.body, "mobile", "Phone"),
       requireString(req.body, "country", "Country").toUpperCase(),
       config.partner.portalLink,
-      requireString(req.body, "password", "Password")
+      requireString(req.body, "password", "Password"),
+      // BDM is recorded in the sheet only; it is never part of the partner email.
+      requireString(req.body, "bdm", "BDM")
     ];
 
     const result = await services.appendPartnerRow(row);
-    log("info", "sheet.row_added", { requestId: req.id, ip: req.ip, email: row[1], range: result.updatedRange });
+    log("info", "sheet.row_added", { requestId: req.id, ip: req.ip, email: row[1], bdm: row[6], range: result.updatedRange });
     return res.json({ ok: true, ...result });
   });
 
